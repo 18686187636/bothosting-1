@@ -111,6 +111,43 @@ def diag_turnstile_dom(sb, errors=None):
             print("   [diag][exec-error] " + str(err)[:200])
 
 
+# ---------- 桌面视口保证 ----------
+def ensure_desktop_viewport(sb) -> bool:
+    """
+    最大化窗口并尝试设置为 1280x900。
+    若物理屏幕较小导致 innerWidth 仍 < 1050, 用 CDP 强制桌面视口,
+    以触发网站的 lg/desktop 断点, 让 Renew free plan 按钮显示出来。
+    """
+    try:
+        sb.driver.maximize_window()
+    except Exception:
+        pass
+    try:
+        sb.set_window_size(1280, 900)
+    except Exception:
+        pass
+    time.sleep(0.5)
+
+    try:
+        w = int(js(sb, "return window.innerWidth || 0;", 0) or 0)
+    except Exception:
+        w = 0
+
+    if w < 1050:
+        try:
+            sb.driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": 1280,
+                "height": 900,
+                "deviceScaleFactor": 1,
+                "mobile": False
+            })
+            print("🖥️ 已通过 CDP 强制桌面视口 1280x900")
+            return True
+        except Exception as e:
+            print(f"⚠️ 强制桌面视口失败: {e}")
+    return False
+
+
 # ---------- 遮挡层清理: 隐私弹窗 + 底部横幅广告 ----------
 DISMISS_OVERLAYS_JS = """
 function closePrivacyPopup() {
@@ -190,6 +227,7 @@ function hideBottomAds() {
             } catch (e) {}
             var p = f;
             for (var d = 0; d < 6 && p; d++) {
+                if (p !== f && (p.innerText || '').indexOf('Renew free plan') !== -1) break;
                 var pr = p.getBoundingClientRect();
                 var pcs = window.getComputedStyle(p);
                 if (pcs.position === 'fixed' || pcs.position === 'sticky' ||
@@ -220,6 +258,7 @@ function hideBottomAds() {
     for (var k = 0; k < elems.length; k++) {
         var el = elems[k];
         if (el.closest && el.closest('div[role="dialog"]')) continue;
+        if ((el.innerText || '').indexOf('Renew free plan') !== -1) continue;
         var rect = el.getBoundingClientRect();
         if (rect.height < 35 || rect.width < 100) continue;
         var cs = window.getComputedStyle(el);
@@ -635,6 +674,28 @@ def _os_click(x: int, y: int, trajectory: bool = True) -> bool:
             return False
 
 
+def _cdp_mouse_click(sb, cx: int, cy: int) -> bool:
+    """当视口坐标超出物理屏幕时使用 CDP 鼠标事件点击。"""
+    try:
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": int(cx), "y": int(cy)
+        })
+        time.sleep(random.uniform(0.05, 0.12))
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": int(cx), "y": int(cy),
+            "button": "left", "clickCount": 1
+        })
+        time.sleep(random.uniform(0.04, 0.09))
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": int(cx), "y": int(cy),
+            "button": "left", "clickCount": 1
+        })
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 鼠标点击失败: {e}")
+        return False
+
+
 def _point_occluded(sb, cx, cy) -> bool:
     script = f"""
     var el = document.elementFromPoint({int(cx)}, {int(cy)});
@@ -708,15 +769,24 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
     try:
         wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
                     " window.outerHeight + '|' + window.innerHeight + '|' +"
-                    " (window.devicePixelRatio || 1);", "")
+                    " (window.devicePixelRatio || 1) + '|' + window.screen.width + '|' + window.screen.height + '|' +"
+                    " window.innerWidth;", "")
         parts = str(wi).split("|")
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
         bar = int(parts[2] or 800) - int(parts[3] or 768)
         dpr = float(parts[4] or 1) or 1.0
+        sw, sh = int(parts[5] or 1920), int(parts[6] or 1080)
+        iw = int(parts[7] or 0)
+
         ax = int(cx) + sx
         ay = int(cy) + sy + bar
-        print(f"🖱️ 底层轨迹点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
-        _os_click(ax, ay, trajectory=True)
+
+        if iw > sw or ax >= sw or ay >= sh or ax < 0 or ay < 0:
+            print(f"🖱️ 坐标超出物理屏幕，改用 CDP 鼠标点击 ({cx}, {cy}) [inner={iw}, screen={sw}x{sh}]")
+            _cdp_mouse_click(sb, cx, cy)
+        else:
+            print(f"🖱️ 底层轨迹点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
+            _os_click(ax, ay, trajectory=True)
         time.sleep(3)
         return True
     except Exception as e:
@@ -895,10 +965,13 @@ def get_expiry_from_dom(sb) -> str:
 def find_renew_button(sb, timeout=20):
     """
     轮询账单页, 扫描所有 button/a/[role=button] 中文本包含 Renew 的元素。
+    优先返回可见且可用的按钮; 若始终隐藏但 DOM 中存在未禁用按钮, 作为兜底返回。
     返回 (button_text_or_None, countdown_or_None, diag_text)
     """
+    ensure_desktop_viewport(sb)
     deadline = time.time() + timeout
     last_diag = None
+    hidden_candidate = None
 
     while time.time() < deadline:
         dismiss_overlays(sb)
@@ -916,6 +989,17 @@ def find_renew_button(sb, timeout=20):
                                       cs.display !== 'none' &&
                                       cs.visibility !== 'hidden' &&
                                       cs.opacity !== '0';
+                        var hiddenReason = '';
+                        if (!visible) {
+                            var cur = el;
+                            for (var d = 0; d < 8 && cur; d++) {
+                                var ccs = window.getComputedStyle(cur);
+                                if (ccs.display === 'none') { hiddenReason = 'display:none@' + cur.tagName + '.' + (typeof cur.className === 'string' ? cur.className.slice(0,40) : ''); break; }
+                                if (ccs.visibility === 'hidden') { hiddenReason = 'visibility:hidden@' + cur.tagName; break; }
+                                cur = cur.parentElement;
+                            }
+                            if (!hiddenReason) hiddenReason = 'zero-size';
+                        }
                         res.push({
                             tag: el.tagName,
                             text: txt.slice(0, 160),
@@ -923,6 +1007,7 @@ def find_renew_button(sb, timeout=20):
                             id: el.id || '',
                             disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
                             visible: visible,
+                            hiddenReason: hiddenReason,
                             rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]
                         });
                     }
@@ -940,31 +1025,36 @@ def find_renew_button(sb, timeout=20):
         except Exception:
             items = []
 
-        # 记录所有匹配到的按钮, 便于排查
         if items:
             print(f"🔎 找到 {len(items)} 个含 Renew 的元素:")
             for it in items:
                 print(f"   - {it.get('tag')} visible={it.get('visible')} disabled={it.get('disabled')} "
-                      f"rect={it.get('rect')} class='{it.get('cls','')[:60]}' text='{it.get('text','')[:80]}'")
+                      f"rect={it.get('rect')} reason='{it.get('hiddenReason','')}' "
+                      f"class='{it.get('cls','')[:60]}' text='{it.get('text','')[:80]}'")
 
         for it in items:
             text = it.get("text", "")
-            if not it.get("visible"):
-                continue
             m = re.search(r"(?:Renew\s+in|Renewal\s+cooldown)\s*(\d{1,2}:\d{2}:\d{2})", text, re.I)
-            if m:
+            if m and it.get("visible"):
                 return None, m.group(1), text
             if re.search(r"\bRenew\b", text, re.I) and not it.get("disabled"):
-                return text, None, text
+                if it.get("visible"):
+                    return text, None, text
+                if hidden_candidate is None:
+                    hidden_candidate = text
 
         time.sleep(1.5)
 
+    if hidden_candidate:
+        print(f"⚠️ 未找到可见续期按钮, 将使用隐藏候选按钮兜底: '{hidden_candidate}'")
+        return hidden_candidate, None, last_diag
+
     print(f"🔎 续期按钮诊断(未找到可用按钮): {last_diag}")
-    return None, None, None
+    return None, None, last_diag
 
 
 def click_renew_by_text(sb, button_text) -> bool:
-    """点击文本匹配的续期按钮。优先 JS 点击可见元素，失败回退 XPath。"""
+    """点击文本匹配的续期按钮。优先可见元素，再回退隐藏元素 JS 点击，最后 XPath。"""
     safe = json.dumps(button_text)
     clicked = js(sb, f"""
         var target = {safe};
@@ -978,7 +1068,7 @@ def click_renew_by_text(sb, button_text) -> bool:
                 if (r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden') {{
                     el.scrollIntoView({{block: 'center'}});
                     el.click();
-                    return 'js_clicked';
+                    return 'js_visible_clicked';
                 }}
             }}
         }}
@@ -986,7 +1076,24 @@ def click_renew_by_text(sb, button_text) -> bool:
     """, "")
 
     if clicked:
-        print(f"🖱️ 已点击续期按钮: {button_text}")
+        print(f"🖱️ 已点击可见续期按钮: {button_text} ({clicked})")
+        return True
+
+    clicked_hidden = js(sb, f"""
+        var target = {safe};
+        var els = document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]');
+        for (var i = 0; i < els.length; i++) {{
+            var el = els[i];
+            var txt = (el.innerText || el.value || el.textContent || '').trim().replace(/\\s+/g, ' ');
+            if (txt === target) {{
+                try {{ el.click(); return 'js_hidden_clicked'; }} catch (e) {{}}
+            }}
+        }}
+        return '';
+    """, "")
+
+    if clicked_hidden:
+        print(f"🖱️ 已通过 JS 点击隐藏续期按钮: {button_text} ({clicked_hidden})")
         return True
 
     try:
@@ -998,7 +1105,7 @@ def click_renew_by_text(sb, button_text) -> bool:
         return False
 
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v4-renew-finder"
+SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v5-desktop-viewport"
 
 
 # 主流程
@@ -1013,7 +1120,7 @@ def main():
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
-    chrome_args = []
+    chrome_args = ["--window-size=1280,900"]
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
@@ -1030,6 +1137,7 @@ def main():
         sb_kwargs["chromium_arg"] = chrome_args
 
     with SB(**sb_kwargs) as sb:
+        ensure_desktop_viewport(sb)
         try:
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
@@ -1044,6 +1152,7 @@ def main():
                 print(f"🌐 访问 {BASE_URL}/login")
                 sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
+                ensure_desktop_viewport(sb)
                 apply_timezone(sb)
                 sb.sleep(5)
                 dismiss_overlays(sb)
@@ -1083,6 +1192,7 @@ def main():
 
                 sb.open(f"{BASE_URL}/dash/billings")
                 sb.wait_for_ready_state_complete()
+                ensure_desktop_viewport(sb)
                 apply_timezone(sb)
                 sb.sleep(3)
                 dismiss_overlays(sb)
@@ -1105,6 +1215,7 @@ def main():
 
         # 提取当前到期日期
         sb.sleep(3)
+        ensure_desktop_viewport(sb)
         dismiss_overlays(sb)
         try:
             page_source = sb.get_page_text() + "\n" + sb.get_page_source()
@@ -1121,7 +1232,7 @@ def main():
         outer_renew_text, countdown_text, button_diag_text = find_renew_button(sb, timeout=20)
 
         if outer_renew_text:
-            print(f"✅ 续期按钮可用: '{button_diag_text}'")
+            print(f"✅ 续期按钮可用: '{outer_renew_text}'")
         elif countdown_text:
             print(f"⏳ 续期冷却中, 未到续期时间: '{button_diag_text}'")
         else:
@@ -1131,6 +1242,7 @@ def main():
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
+                ensure_desktop_viewport(sb)
                 dismiss_overlays(sb)
                 click_renew_by_text(sb, outer_renew_text)
                 sb.sleep(10)
@@ -1156,6 +1268,7 @@ def main():
                 except Exception:
                     pass
                 sb.sleep(4)
+                ensure_desktop_viewport(sb)
                 dismiss_overlays(sb)
                 try:
                     click_renew_by_text(sb, outer_renew_text)
@@ -1277,6 +1390,7 @@ def main():
             print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
+            ensure_desktop_viewport(sb)
             dismiss_overlays(sb)
 
             # 提取新的到期日期和倒计时
