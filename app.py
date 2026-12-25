@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, shutil, requests, subprocess, ctypes
+import os, re, sys, time, random, shutil, requests, subprocess, ctypes, json
 from seleniumbase import SB
 
 # Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
@@ -122,10 +122,9 @@ function closePrivacyPopup() {
         var t = (el.innerText || el.textContent || '');
         if (t.indexOf('How your data is used') !== -1 ||
             t.indexOf('Your privacy preferences') !== -1 ||
-            t.indexOf('privacy settings') !== -1 && t.indexOf('partner list') !== -1) {
+            (t.indexOf('privacy settings') !== -1 && t.indexOf('partner list') !== -1)) {
             var r = el.getBoundingClientRect();
             if (r.width > 50 && r.height > 30 && r.width < window.innerWidth * 0.92) {
-                // 尽量取包含标题的较小容器
                 if (!hit || (r.width * r.height < hit.getBoundingClientRect().width * hit.getBoundingClientRect().height)) {
                     hit = el;
                 }
@@ -134,7 +133,6 @@ function closePrivacyPopup() {
     }
     if (!hit) return 'none';
 
-    // 1) 查找弹窗内的关闭按钮 (× / aria-label=Close)
     var cands = hit.querySelectorAll('button, [role="button"], a, span, svg, div, i');
     var closeBtn = null;
     for (var j = 0; j < cands.length; j++) {
@@ -156,7 +154,6 @@ function closePrivacyPopup() {
         try { closeBtn.click(); log.push('btn_clicked'); } catch (e) {}
     }
 
-    // 2) 无论是否点到按钮, 向上把 fixed/absolute 弹窗容器隐藏, 防止遮挡
     var cur = hit;
     for (var k = 0; k < 10 && cur; k++) {
         var cs = window.getComputedStyle(cur);
@@ -178,7 +175,6 @@ function closePrivacyPopup() {
 
 function hideBottomAds() {
     var log = [];
-    // 1) 隐藏 googlesyndication / doubleclick / pagead iframe 及其固定底部父容器
     var ifr = document.querySelectorAll('iframe');
     for (var i = 0; i < ifr.length; i++) {
         var f = ifr[i];
@@ -211,7 +207,6 @@ function hideBottomAds() {
         }
     }
 
-    // 2) 隐藏 ins.adsbygoogle 等广告占位
     var ins = document.querySelectorAll('ins.adsbygoogle, [id^="google_ads_iframe"], [id*="div-gpt-ad"]');
     for (var m = 0; m < ins.length; m++) {
         try {
@@ -221,11 +216,10 @@ function hideBottomAds() {
         log.push('ins_hidden');
     }
 
-    // 3) 隐藏底部固定横幅 (如 Valentine / Senior Singles / Open >)
     var elems = document.querySelectorAll('div, section, aside, footer');
     for (var k = 0; k < elems.length; k++) {
         var el = elems[k];
-        if (el.closest && el.closest('div[role="dialog"]')) continue; // 绝不能隐藏续期弹窗
+        if (el.closest && el.closest('div[role="dialog"]')) continue;
         var rect = el.getBoundingClientRect();
         if (rect.height < 35 || rect.width < 100) continue;
         var cs = window.getComputedStyle(el);
@@ -235,7 +229,8 @@ function hideBottomAds() {
 
         var tx = (el.innerText || '').replace(/\\s+/g, ' ');
         if (tx.indexOf('Renew your Free plan') !== -1 ||
-            tx.indexOf('Renew for') !== -1) {
+            tx.indexOf('Renew for') !== -1 ||
+            tx.indexOf('Renew free plan') !== -1) {
             continue;
         }
         var looksLikeAd = (tx.indexOf('Valentine') !== -1 ||
@@ -250,7 +245,6 @@ function hideBottomAds() {
                 el.style.setProperty('pointer-events', 'none', 'important');
             } catch (e) {}
             log.push('banner_hidden');
-            // 尝试同时隐藏其直接父容器 (若父容器仍是底部固定广告壳)
             var par = el.parentElement;
             if (par && !(par.closest && par.closest('div[role="dialog"]'))) {
                 try {
@@ -614,9 +608,9 @@ def _windows_mouse_click(x: int, y: int, trajectory: bool = True) -> bool:
         else:
             user32.SetCursorPos(int(x), int(y))
             time.sleep(0.08)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
         time.sleep(random.uniform(0.04, 0.09))
-        user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
         return True
     except Exception:
         return False
@@ -642,12 +636,10 @@ def _os_click(x: int, y: int, trajectory: bool = True) -> bool:
 
 
 def _point_occluded(sb, cx, cy) -> bool:
-    """检查视口坐标 (cx, cy) 是否被隐私弹窗/底部广告遮挡。"""
     script = f"""
     var el = document.elementFromPoint({int(cx)}, {int(cy)});
     if (!el) return 'none';
     var tag = (el.tagName || '').toUpperCase();
-    // 如果落在 Cloudflare iframe 或 Turnstile 容器内, 视为未遮挡
     if (tag === 'IFRAME' && ((el.src || '').indexOf('cloudflare') !== -1 ||
                              (el.src || '').indexOf('challenge') !== -1)) {{
         return 'ok_iframe';
@@ -679,7 +671,6 @@ def _point_occluded(sb, cx, cy) -> bool:
 
 
 def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """优先用 CDP 穿透获取 Turnstile iframe 真实框, 清理遮挡后做 OS 级轨迹点击。"""
     box = None
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
@@ -701,11 +692,9 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
             return False
         cx, cy = int(coords["cx"]), int(coords["cy"])
 
-    # 点击前清理可能遮挡的隐私弹窗/底部广告
     dismiss_overlays(sb)
     time.sleep(0.8)
 
-    # 检查坐标是否仍被遮挡
     if _point_occluded(sb, cx, cy):
         print("🔄 坐标仍被遮挡, 再次清理弹窗并重新计算坐标...")
         dismiss_overlays(sb)
@@ -736,12 +725,6 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
 
 
 def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
-    """单次点击尝试, 按 tier 轮换:
-    0: CDP 定位 + OS 轨迹点击 (主力)
-    1: driver.uc_gui_click_captcha()
-    2: sb.cdp.solve_captcha()
-    3: sb.cdp.click_captcha()
-    """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
@@ -790,7 +773,6 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
 
 def solve_turnstile(sb, timeout=150, tag="Turnstile", first_wait=FIRST_WAIT,
                     click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD) -> bool:
-    """轮询 token; 每轮先清理遮挡层, 每次最多点一次, 轮换点击方式。"""
     if turnstile_token(sb):
         return True
 
@@ -869,15 +851,15 @@ def format_countdown(countdown_str: str) -> str:
         return countdown_str
 
 
-# 归一化日期为 YYYY/MM/DD (如 28 Dec 2026 则保持原样)
+# 归一化日期
 def normalize_date(date_str: str) -> str:
     date_str = date_str.strip()
     if '/' in date_str:
         parts = date_str.split('/')
         if len(parts) == 3:
-            if len(parts[2]) == 4:   # MM/DD/YYYY
+            if len(parts[2]) == 4:
                 return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-            if len(parts[0]) == 4:   # YYYY/MM/DD
+            if len(parts[0]) == 4:
                 return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
@@ -909,7 +891,114 @@ def get_expiry_from_dom(sb) -> str:
     return None
 
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v3-overlayfix"
+# ---------- 续期按钮扫描与点击 ----------
+def find_renew_button(sb, timeout=20):
+    """
+    轮询账单页, 扫描所有 button/a/[role=button] 中文本包含 Renew 的元素。
+    返回 (button_text_or_None, countdown_or_None, diag_text)
+    """
+    deadline = time.time() + timeout
+    last_diag = None
+
+    while time.time() < deadline:
+        dismiss_overlays(sb)
+        try:
+            data = js(sb, """
+                var res = [];
+                var els = document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var txt = (el.innerText || el.value || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                    if (/renew/i.test(txt)) {
+                        var r = el.getBoundingClientRect();
+                        var cs = window.getComputedStyle(el);
+                        var visible = r.width > 0 && r.height > 0 &&
+                                      cs.display !== 'none' &&
+                                      cs.visibility !== 'hidden' &&
+                                      cs.opacity !== '0';
+                        res.push({
+                            tag: el.tagName,
+                            text: txt.slice(0, 160),
+                            cls: (typeof el.className === 'string' ? el.className : ''),
+                            id: el.id || '',
+                            disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+                            visible: visible,
+                            rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]
+                        });
+                    }
+                }
+                return JSON.stringify(res);
+            """, "[]")
+        except Exception as e:
+            print(f"⚠️ 扫描续期按钮异常: {e}")
+            time.sleep(1.5)
+            continue
+
+        last_diag = data
+        try:
+            items = json.loads(data) if isinstance(data, str) else (data or [])
+        except Exception:
+            items = []
+
+        # 记录所有匹配到的按钮, 便于排查
+        if items:
+            print(f"🔎 找到 {len(items)} 个含 Renew 的元素:")
+            for it in items:
+                print(f"   - {it.get('tag')} visible={it.get('visible')} disabled={it.get('disabled')} "
+                      f"rect={it.get('rect')} class='{it.get('cls','')[:60]}' text='{it.get('text','')[:80]}'")
+
+        for it in items:
+            text = it.get("text", "")
+            if not it.get("visible"):
+                continue
+            m = re.search(r"(?:Renew\s+in|Renewal\s+cooldown)\s*(\d{1,2}:\d{2}:\d{2})", text, re.I)
+            if m:
+                return None, m.group(1), text
+            if re.search(r"\bRenew\b", text, re.I) and not it.get("disabled"):
+                return text, None, text
+
+        time.sleep(1.5)
+
+    print(f"🔎 续期按钮诊断(未找到可用按钮): {last_diag}")
+    return None, None, None
+
+
+def click_renew_by_text(sb, button_text) -> bool:
+    """点击文本匹配的续期按钮。优先 JS 点击可见元素，失败回退 XPath。"""
+    safe = json.dumps(button_text)
+    clicked = js(sb, f"""
+        var target = {safe};
+        var els = document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]');
+        for (var i = 0; i < els.length; i++) {{
+            var el = els[i];
+            var txt = (el.innerText || el.value || el.textContent || '').trim().replace(/\\s+/g, ' ');
+            if (txt === target) {{
+                var r = el.getBoundingClientRect();
+                var cs = window.getComputedStyle(el);
+                if (r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden') {{
+                    el.scrollIntoView({{block: 'center'}});
+                    el.click();
+                    return 'js_clicked';
+                }}
+            }}
+        }}
+        return '';
+    """, "")
+
+    if clicked:
+        print(f"🖱️ 已点击续期按钮: {button_text}")
+        return True
+
+    try:
+        sb.click(f'xpath://*[normalize-space(.)="{button_text}"]', timeout=5)
+        print(f"🖱️ 已通过 XPath 点击续期按钮: {button_text}")
+        return True
+    except Exception as e:
+        print(f"⚠️ 点击续期按钮失败: {e}")
+        return False
+
+
+SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v4-renew-finder"
 
 
 # 主流程
@@ -959,7 +1048,7 @@ def main():
                 sb.sleep(5)
                 dismiss_overlays(sb)
 
-                sb.click('button[type="submit"]')  # 点击 Continue with email
+                sb.click('button[type="submit"]')
                 sb.sleep(12)
                 dismiss_overlays(sb)
 
@@ -987,7 +1076,7 @@ def main():
 
                 sb.sleep(1)
                 dismiss_overlays(sb)
-                sb.click('button[type="submit"]')  # 点击登录按钮
+                sb.click('button[type="submit"]')
                 print("🖱️ 提交登录按钮")
                 sb.sleep(6)
                 sb.wait_for_ready_state_complete()
@@ -1016,6 +1105,7 @@ def main():
 
         # 提取当前到期日期
         sb.sleep(3)
+        dismiss_overlays(sb)
         try:
             page_source = sb.get_page_text() + "\n" + sb.get_page_source()
         except Exception:
@@ -1026,37 +1116,23 @@ def main():
         else:
             print("⚠️ 未能提取当前到期日期")
 
-        # 寻找外部续期按钮
-        outer_renew_selector = None
-        countdown_text = None
-        possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
-        ]
+        # 扫描续期按钮 / 冷却倒计时
+        print("🔎 正在扫描续期按钮...")
+        outer_renew_text, countdown_text, button_diag_text = find_renew_button(sb, timeout=20)
 
-        for selector in possible_selectors:
-            try:
-                if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                    if match:
-                        countdown_text = match.group(1)
-                        print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
-                        break
-                    elif "Renew" in button_text:
-                        outer_renew_selector = selector
-                        print(f"✅ 续期按钮可用: '{button_text}'")
-                        break
-            except Exception:
-                pass
+        if outer_renew_text:
+            print(f"✅ 续期按钮可用: '{button_diag_text}'")
+        elif countdown_text:
+            print(f"⏳ 续期冷却中, 未到续期时间: '{button_diag_text}'")
+        else:
+            print(f"⚠️ 未找到续期按钮或倒计时, 最后诊断: {button_diag_text}")
 
-        if outer_renew_selector:
+        if outer_renew_text:
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
                 dismiss_overlays(sb)
-                sb.click(outer_renew_selector)
+                click_renew_by_text(sb, outer_renew_text)
                 sb.sleep(10)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
@@ -1082,7 +1158,7 @@ def main():
                 sb.sleep(4)
                 dismiss_overlays(sb)
                 try:
-                    sb.click(outer_renew_selector)
+                    click_renew_by_text(sb, outer_renew_text)
                     sb.sleep(12)
                 except Exception as e:
                     print(f"⚠️ 重新点击续期按钮失败: {e}")
@@ -1121,7 +1197,6 @@ def main():
                     pass
                 sb.sleep(1)
 
-            # 弹窗出现后, 立刻关闭 "How your data is used" 和底部横幅广告
             print("🧹 清理续期弹窗上的隐私弹窗和底部广告...")
             dismiss_overlays(sb)
             sb.sleep(2)
@@ -1164,7 +1239,6 @@ def main():
                 print(f"主选择器点击失败: {e}")
 
             if not modal_button_clicked:
-                # 回退: 按文本 "Renew for N days" 点击
                 for fb_sel in [
                     'button:contains("Renew for")',
                     'div[role="dialog"] button:contains("Renew")',
@@ -1178,7 +1252,6 @@ def main():
                         pass
 
             if not modal_button_clicked:
-                # 最后回退: JS 直接触发弹窗内 Renew 按钮
                 clicked_js = js(sb, """
                     var btns = document.querySelectorAll('div[role="dialog"] button, button');
                     for (var i = 0; i < btns.length; i++) {
