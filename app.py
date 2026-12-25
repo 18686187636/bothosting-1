@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, shutil, requests, subprocess,ctypes
+import os, re, sys, time, random, shutil, requests, subprocess, ctypes
 from seleniumbase import SB
 
 # Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
@@ -12,16 +12,17 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 # 环境变量配置(可以直接私库在双引号里填写)
-EMAIL         = os.environ.get("EMAIL") or "wxxuux@gmail.com"           # 邮箱必填，登录和通知使用
-PASSWORD      = os.environ.get("PASSWORD") or "Lkwn36257@"        # 主用密码登录方式, 失败时才使用,必须填写
-TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or "6018078561"      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or "7535846002:AAF-b51hzSRufs1UGt6o-9hZEvVB5wwMJOM"    # TG bot token 
+EMAIL         = os.environ.get("EMAIL") or "wxxuux@gmail.com"
+PASSWORD      = os.environ.get("PASSWORD") or "Lkwn36257@"
+TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or "6018078561"
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or "7535846002:AAF-b51hzSRufs1UGt6o-9hZEvVB5wwMJOM"
 
 BASE_URL = "https://bot-hosting.net"
 
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
     sys.exit(1)
+
 
 # 发送tg通知
 def send_telegram_message(message: str):
@@ -35,6 +36,7 @@ def send_telegram_message(message: str):
     except Exception as e:
         print(f"❌ Telegram 发送失败: {e}")
 
+
 # 通知格式
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
     local_time = time.gmtime(time.time() + 8 * 3600)
@@ -46,8 +48,8 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = EMAIL[:2] + '****' 
-    
+        masked_email = EMAIL[:2] + '****'
+
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
         "",
@@ -62,6 +64,7 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         lines.append(f"⚠️ 错误信息: {error}")
     lines.append(f"⏱️ 登录时间: {now}")
     return "\n".join(lines)
+
 
 # ---------- 基础工具 ----------
 def js(sb, script, default=None, errors=None):
@@ -79,6 +82,7 @@ def js(sb, script, default=None, errors=None):
             if errors is not None:
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
+
 
 # Turnstile 定位失败时的现场诊断快照
 def diag_turnstile_dom(sb, errors=None):
@@ -106,11 +110,180 @@ def diag_turnstile_dom(sb, errors=None):
         for err in errors:
             print("   [diag][exec-error] " + str(err)[:200])
 
-# ---------- Turnstile 逻辑 (移植自 cloudflare-turnstile-skill/scripts/turnstile_solver.py) ----------
-# 三级点击: OS级真实点击 > CDP坐标点击 > cdp.click_captcha; 以隐藏域 token 判定是否通过。
-# 本机为 Windows + 175% DPI, Tier-1 坐标换算已按 devicePixelRatio 校正。
 
-# Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
+# ---------- 遮挡层清理: 隐私弹窗 + 底部横幅广告 ----------
+DISMISS_OVERLAYS_JS = """
+function closePrivacyPopup() {
+    var log = [];
+    var all = document.querySelectorAll('div, section, aside, dialog, [role="dialog"]');
+    var hit = null;
+    for (var i = 0; i < all.length; i++) {
+        var el = all[i];
+        var t = (el.innerText || el.textContent || '');
+        if (t.indexOf('How your data is used') !== -1 ||
+            t.indexOf('Your privacy preferences') !== -1 ||
+            t.indexOf('privacy settings') !== -1 && t.indexOf('partner list') !== -1) {
+            var r = el.getBoundingClientRect();
+            if (r.width > 50 && r.height > 30 && r.width < window.innerWidth * 0.92) {
+                // 尽量取包含标题的较小容器
+                if (!hit || (r.width * r.height < hit.getBoundingClientRect().width * hit.getBoundingClientRect().height)) {
+                    hit = el;
+                }
+            }
+        }
+    }
+    if (!hit) return 'none';
+
+    // 1) 查找弹窗内的关闭按钮 (× / aria-label=Close)
+    var cands = hit.querySelectorAll('button, [role="button"], a, span, svg, div, i');
+    var closeBtn = null;
+    for (var j = 0; j < cands.length; j++) {
+        var b = cands[j];
+        var al = (b.getAttribute('aria-label') || '').toLowerCase();
+        var title = (b.getAttribute('title') || '').toLowerCase();
+        var txt = (b.innerText || b.textContent || '').trim();
+        var cls = (typeof b.className === 'string' ? b.className : '');
+        var br = b.getBoundingClientRect();
+        if (br.width <= 0 || br.height <= 0) continue;
+        if (al.indexOf('close') !== -1 || title.indexOf('close') !== -1 ||
+            txt === '×' || txt === '✕' || txt === '✖' || txt === 'X' || txt === 'x' ||
+            /(^|\\s|-)close(\\s|$|-)/i.test(cls)) {
+            closeBtn = b;
+            break;
+        }
+    }
+    if (closeBtn) {
+        try { closeBtn.click(); log.push('btn_clicked'); } catch (e) {}
+    }
+
+    // 2) 无论是否点到按钮, 向上把 fixed/absolute 弹窗容器隐藏, 防止遮挡
+    var cur = hit;
+    for (var k = 0; k < 10 && cur; k++) {
+        var cs = window.getComputedStyle(cur);
+        var cr = cur.getBoundingClientRect();
+        if (cs.position === 'fixed' || cs.position === 'absolute' ||
+            (cr.width >= window.innerWidth * 0.3 && cr.height >= 80)) {
+            try {
+                cur.style.setProperty('display', 'none', 'important');
+                cur.style.setProperty('visibility', 'hidden', 'important');
+                cur.style.setProperty('pointer-events', 'none', 'important');
+            } catch (e) {}
+            log.push('container_hidden');
+            break;
+        }
+        cur = cur.parentElement;
+    }
+    return log.join(',');
+}
+
+function hideBottomAds() {
+    var log = [];
+    // 1) 隐藏 googlesyndication / doubleclick / pagead iframe 及其固定底部父容器
+    var ifr = document.querySelectorAll('iframe');
+    for (var i = 0; i < ifr.length; i++) {
+        var f = ifr[i];
+        var src = f.src || '';
+        if (src.indexOf('challenges.cloudflare.com') !== -1) continue;
+        if (src.indexOf('googlesyndication') !== -1 ||
+            src.indexOf('doubleclick') !== -1 ||
+            src.indexOf('pagead') !== -1 ||
+            src.indexOf('adservice') !== -1) {
+            try {
+                f.style.setProperty('display', 'none', 'important');
+                f.style.setProperty('pointer-events', 'none', 'important');
+            } catch (e) {}
+            var p = f;
+            for (var d = 0; d < 6 && p; d++) {
+                var pr = p.getBoundingClientRect();
+                var pcs = window.getComputedStyle(p);
+                if (pcs.position === 'fixed' || pcs.position === 'sticky' ||
+                    (pr.bottom >= window.innerHeight - 60 && pr.height >= 40)) {
+                    try {
+                        p.style.setProperty('display', 'none', 'important');
+                        p.style.setProperty('visibility', 'hidden', 'important');
+                        p.style.setProperty('pointer-events', 'none', 'important');
+                    } catch (e) {}
+                    log.push('ad_fixed_hidden');
+                    break;
+                }
+                p = p.parentElement;
+            }
+        }
+    }
+
+    // 2) 隐藏 ins.adsbygoogle 等广告占位
+    var ins = document.querySelectorAll('ins.adsbygoogle, [id^="google_ads_iframe"], [id*="div-gpt-ad"]');
+    for (var m = 0; m < ins.length; m++) {
+        try {
+            ins[m].style.setProperty('display', 'none', 'important');
+            ins[m].style.setProperty('pointer-events', 'none', 'important');
+        } catch (e) {}
+        log.push('ins_hidden');
+    }
+
+    // 3) 隐藏底部固定横幅 (如 Valentine / Senior Singles / Open >)
+    var elems = document.querySelectorAll('div, section, aside, footer');
+    for (var k = 0; k < elems.length; k++) {
+        var el = elems[k];
+        if (el.closest && el.closest('div[role="dialog"]')) continue; // 绝不能隐藏续期弹窗
+        var rect = el.getBoundingClientRect();
+        if (rect.height < 35 || rect.width < 100) continue;
+        var cs = window.getComputedStyle(el);
+        var isBottomFixed = (cs.position === 'fixed' || cs.position === 'sticky') &&
+                            rect.bottom >= window.innerHeight - 80;
+        if (!isBottomFixed) continue;
+
+        var tx = (el.innerText || '').replace(/\\s+/g, ' ');
+        if (tx.indexOf('Renew your Free plan') !== -1 ||
+            tx.indexOf('Renew for') !== -1) {
+            continue;
+        }
+        var looksLikeAd = (tx.indexOf('Valentine') !== -1 ||
+                           tx.indexOf('Senior Singles') !== -1 ||
+                           tx.indexOf('Dating for') !== -1 ||
+                           tx.indexOf('Sponsored') !== -1 ||
+                           /\\bOpen\\s*>/.test(tx)) && tx.length < 600;
+        if (looksLikeAd) {
+            try {
+                el.style.setProperty('display', 'none', 'important');
+                el.style.setProperty('visibility', 'hidden', 'important');
+                el.style.setProperty('pointer-events', 'none', 'important');
+            } catch (e) {}
+            log.push('banner_hidden');
+            // 尝试同时隐藏其直接父容器 (若父容器仍是底部固定广告壳)
+            var par = el.parentElement;
+            if (par && !(par.closest && par.closest('div[role="dialog"]'))) {
+                try {
+                    par.style.setProperty('display', 'none', 'important');
+                    par.style.setProperty('pointer-events', 'none', 'important');
+                } catch (e) {}
+            }
+        }
+    }
+    return log.join(',') || 'none';
+}
+
+var r1 = closePrivacyPopup();
+var r2 = hideBottomAds();
+return JSON.stringify({privacy: r1, ads: r2});
+"""
+
+
+def dismiss_overlays(sb) -> bool:
+    """关闭 'How your data is used' 隐私弹窗并隐藏底部横幅广告。"""
+    try:
+        res = js(sb, DISMISS_OVERLAYS_JS, '{"privacy":"none","ads":"none"}')
+        res_str = str(res)
+        if '"privacy":"none"' not in res_str or '"ads":"none"' not in res_str:
+            print(f"🧹 已清理遮挡层: {res_str}")
+            return True
+        return False
+    except Exception as e:
+        print(f"⚠️ 清理遮挡层失败: {e}")
+        return False
+
+
+# ---------- Turnstile 逻辑 ----------
 TURNSTILE_TOKEN_JS = """
 try { if (window.turnstile && window.turnstile.getResponse) {
         var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
@@ -124,7 +297,6 @@ return document.querySelector(
 ) !== null;
 """
 
-# 定位复选框组件, 返回其左缘 + 复选框中心处的视口坐标
 TS_COORDS_JS = """
 function findWidget(root) {
     var els = root.querySelectorAll(
@@ -162,7 +334,6 @@ if (hr.y < 0 || hr.y + hr.height > window.innerHeight) {
 return {cx: Math.round(hr.x + %d), cy: Math.round(hr.y + hr.height / 2)};
 """
 
-# 现场状态快照: iframe 是否可见/位置、容器尺寸、token 长度、窗口几何
 TURNSTILE_STATE_JS = """
 function findWidget(root) {
     var els = root.querySelectorAll(
@@ -193,8 +364,6 @@ var allIfr = document.querySelectorAll('iframe').length;
 var tok = '';
 try { if (window.turnstile && window.turnstile.getResponse) tok = window.turnstile.getResponse() || ''; } catch (e) {}
 if (!tok && inp) tok = inp.value || '';
-// 组件外壳 (CF 渲染时创建, 300x72 左右); 即使 iframe 在 closed shadow root 里
-// 看不到, 这个外壳也一定在, 用它判断组件是否已渲染。
 var wrapRect = null;
 if (inp && inp.parentElement) {
     var wr = inp.parentElement.getBoundingClientRect();
@@ -222,9 +391,9 @@ return {iframe: ifr, iframeSrc: ifrSrc, iframes: allIfr,
         win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight, window.devicePixelRatio]};
 """
 
+
 def _cdp_turnstile_iframes(sb):
-    """用 CDP 穿透 closed shadow root 找 Turnstile iframe (JS 看不到 closed shadow)。
-    返回 [{src, box:[x,y,w,h]}] (视口 CSS 坐标); 失败返回 None。"""
+    """用 CDP 穿透 closed shadow root 找 Turnstile iframe (JS 看不到 closed shadow)。"""
     try:
         doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
     except Exception:
@@ -257,23 +426,32 @@ def _cdp_turnstile_iframes(sb):
     return out
 
 
-# ---------------- defaults (skill 调参项) ----------------
-FIRST_WAIT = 8.0        # 首次点击前的等待秒数
-CLICK_RETRY = 10.0      # 两次点击的基础间隔
-CLICK_JITTER = 3.0      # 随机抖动, 避免点击节奏过于规律
-XPAD = 30               # 组件左缘到复选框中心的像素偏移
+def _cdp_turnstile_box(sb):
+    """返回 Turnstile iframe 的视口 CSS 坐标 [x, y, w, h]。"""
+    frames = _cdp_turnstile_iframes(sb)
+    if not frames:
+        return None
+    for f in frames:
+        if f.get("box"):
+            return f["box"]
+    return None
+
+
+# ---------------- defaults ----------------
+FIRST_WAIT = 8.0
+CLICK_RETRY = 10.0
+CLICK_JITTER = 3.0
+XPAD = 30
 
 
 def apply_timezone(sb, tz="Asia/Tokyo") -> None:
-    """把浏览器时区对齐出口 IP (Tokyo), 避免 Turnstile 时区不一致判定。"""
     try:
         sb.driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": tz})
     except Exception:
         pass
 
 
-# 广告插页 (google_vignette) 检测/关闭: 点击续期按钮后偶尔弹出, 顶部有 "Close"
-# 注意: 取面积最小的 "Close" 元素 (父容器 textContent 也是 Close, 点父容器无效)
+# 广告插页 (google_vignette) 检测/关闭
 _AD_VIGNETTE_FIND_JS = """
 function findCloseBtn() {
     var best = null, bestArea = 1e12;
@@ -304,9 +482,6 @@ if (btn) { btn.click(); return true; }
 return false;
 """
 
-
-# 广告插页 iframe 通常跨域 (googleads), 顶层 JS 看不到里面的 Close/Done;
-# 用大尺寸覆盖视口的 iframe 判断插页是否还在
 AD_VIGNETTE_BIG_IFRAME_JS = """
 var ifr = document.querySelectorAll('iframe');
 for (var i = 0; i < ifr.length; i++) {
@@ -320,8 +495,6 @@ return false;
 
 
 def is_ad_vignette(sb) -> bool:
-    # 注意: 不用 URL 里的 #google_vignette 判断 (关闭后 hash 可能残留),
-    # 以页面实际可见的 Close 元素或大尺寸广告 iframe 为准
     try:
         if js(sb, AD_VIGNETTE_DETECT_JS, False):
             return True
@@ -334,7 +507,6 @@ def is_ad_vignette(sb) -> bool:
 
 
 def _close_ad_in_iframes(sb) -> bool:
-    """切进广告 iframe 里点 Close / Done (跨域 iframe 只能用 WebDriver 切帧)。"""
     try:
         frames = sb.find_elements("iframe")
     except Exception:
@@ -388,7 +560,6 @@ def close_ad_vignette(sb) -> bool:
 
 
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
-    """Turnstile 脚本异步渲染, 轮询等待组件出现。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if js(sb, TURNSTILE_EXISTS_JS, False):
@@ -403,8 +574,6 @@ def turnstile_token(sb) -> str:
 
 
 def _activate_window():
-    """聚焦浏览器窗口, 保证合成点击落在页面里 (仅 X11 需要)。"""
-    import shutil, subprocess
     if os.name == "nt" or not shutil.which("xdotool"):
         return
     for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
@@ -426,25 +595,36 @@ def _activate_window():
         pass
 
 
-def _windows_mouse_click(x: int, y: int) -> bool:
+def _windows_mouse_click(x: int, y: int, trajectory: bool = True) -> bool:
     try:
-        import ctypes
         user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.08)
+        if trajectory:
+            sx = x - random.randint(50, 120)
+            sy = y - random.randint(30, 90)
+            user32.SetCursorPos(int(sx), int(sy))
+            time.sleep(random.uniform(0.08, 0.25))
+            steps = random.randint(6, 12)
+            for i in range(1, steps + 1):
+                t = i / steps
+                mx = int(sx + (x - sx) * t + random.uniform(-2, 2))
+                my = int(sy + (y - sy) * t + random.uniform(-2, 2))
+                user32.SetCursorPos(mx, my)
+                time.sleep(random.uniform(0.008, 0.025))
+            time.sleep(random.uniform(0.05, 0.15))
+        else:
+            user32.SetCursorPos(int(x), int(y))
+            time.sleep(0.08)
         user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
-        time.sleep(0.03)
+        time.sleep(random.uniform(0.04, 0.09))
         user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
         return True
     except Exception:
         return False
 
 
-def _os_click(x: int, y: int) -> bool:
-    """OS 级真实鼠标点击, 对 Turnstile 最可靠; 返回是否真的发出点击。"""
-    import shutil, subprocess
+def _os_click(x: int, y: int, trajectory: bool = True) -> bool:
     if os.name == "nt":
-        return _windows_mouse_click(x, y)
+        return _windows_mouse_click(x, y, trajectory=trajectory)
     if not shutil.which("xdotool"):
         return False
     _activate_window()
@@ -461,20 +641,80 @@ def _os_click(x: int, y: int) -> bool:
             return False
 
 
+def _point_occluded(sb, cx, cy) -> bool:
+    """检查视口坐标 (cx, cy) 是否被隐私弹窗/底部广告遮挡。"""
+    script = f"""
+    var el = document.elementFromPoint({int(cx)}, {int(cy)});
+    if (!el) return 'none';
+    var tag = (el.tagName || '').toUpperCase();
+    // 如果落在 Cloudflare iframe 或 Turnstile 容器内, 视为未遮挡
+    if (tag === 'IFRAME' && ((el.src || '').indexOf('cloudflare') !== -1 ||
+                             (el.src || '').indexOf('challenge') !== -1)) {{
+        return 'ok_iframe';
+    }}
+    if (el.closest && (el.closest('.cf-turnstile') ||
+                       el.closest('[id*="cf-chl"]') ||
+                       el.closest('iframe[src*="challenges.cloudflare.com"]'))) {{
+        return 'ok_wrap';
+    }}
+    var cur = el;
+    for (var i = 0; i < 10 && cur; i++) {{
+        var t = (cur.innerText || cur.textContent || '');
+        if (t.indexOf('How your data is used') !== -1 ||
+            t.indexOf('Your privacy preferences') !== -1 ||
+            t.indexOf('Senior Singles') !== -1 ||
+            t.indexOf('Valentine') !== -1 ||
+            /\\bOpen\\s*>/.test(t)) {{
+            return 'blocked:' + tag + ':' + (cur.className || '');
+        }}
+        cur = cur.parentElement;
+    }}
+    return 'ok_other:' + tag + '#' + (el.id || '') + '.' + (typeof el.className === 'string' ? el.className.slice(0, 60) : '');
+    """
+    res = str(js(sb, script, "unknown"))
+    if res.startswith("blocked:"):
+        print(f"⚠️ 检测到点击坐标被遮挡: {res}")
+        return True
+    return False
+
+
 def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """Tier 1: 视口坐标换算成屏幕坐标后 OS 级点击 (含 DPI 缩放校正)。"""
-    coords = None
-    errors = []
+    """优先用 CDP 穿透获取 Turnstile iframe 真实框, 清理遮挡后做 OS 级轨迹点击。"""
+    box = None
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
-        coords = js(sb, TS_COORDS_JS % xpad, None, errors)
-        if coords:
+        box = _cdp_turnstile_box(sb)
+        if box:
             break
         time.sleep(1)
-    if not coords:
-        print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
-        diag_turnstile_dom(sb, errors)
-        return False
+
+    if box:
+        x, y, w, h = box
+        cx = int(x + xpad)
+        cy = int(y + h / 2)
+        print(f"🔎 CDP 定位 Turnstile iframe: {box} -> 点击点 ({cx}, {cy})")
+    else:
+        coords = js(sb, TS_COORDS_JS % xpad, None)
+        if not coords:
+            print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
+            diag_turnstile_dom(sb)
+            return False
+        cx, cy = int(coords["cx"]), int(coords["cy"])
+
+    # 点击前清理可能遮挡的隐私弹窗/底部广告
+    dismiss_overlays(sb)
+    time.sleep(0.8)
+
+    # 检查坐标是否仍被遮挡
+    if _point_occluded(sb, cx, cy):
+        print("🔄 坐标仍被遮挡, 再次清理弹窗并重新计算坐标...")
+        dismiss_overlays(sb)
+        time.sleep(1.2)
+        box = _cdp_turnstile_box(sb)
+        if box:
+            cx = int(box[0] + xpad)
+            cy = int(box[1] + box[3] / 2)
+            print(f"🔎 重新定位点击点: ({cx}, {cy})")
 
     try:
         wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
@@ -482,14 +722,12 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
                     " (window.devicePixelRatio || 1);", "")
         parts = str(wi).split("|")
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
-        bar = int(parts[2] or 800) - int(parts[3] or 768)   # 浏览器边框高度
+        bar = int(parts[2] or 800) - int(parts[3] or 768)
         dpr = float(parts[4] or 1) or 1.0
-        # screenX/Y 与 client 坐标同处 CSS 像素空间; 进程 DPI-unaware 时
-        # SetCursorPos 也按逻辑坐标处理, 直接用 CSS 坐标相加即可。
-        ax = int(coords["cx"]) + sx
-        ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
-        _os_click(ax, ay)
+        ax = int(cx) + sx
+        ay = int(cy) + sy + bar
+        print(f"🖱️ 底层轨迹点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
+        _os_click(ax, ay, trajectory=True)
         time.sleep(3)
         return True
     except Exception as e:
@@ -498,19 +736,25 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
 
 
 def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
-    """单次点击尝试, 按 tier 轮换方式 (每轮只点一次, 不连点, 避免打断验证):
-    0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
-    1: sb.cdp.solve_captcha()        —— CDP 可信点击
-    2: OS 级坐标点击 (Windows ctypes / Linux xdotool, 含 dpr 校正)
-    3: sb.cdp.click_captcha()        —— 兜底
-    返回是否真的发出了点击 (token 是否出现由外层轮询判断)。
+    """单次点击尝试, 按 tier 轮换:
+    0: CDP 定位 + OS 轨迹点击 (主力)
+    1: driver.uc_gui_click_captcha()
+    2: sb.cdp.solve_captcha()
+    3: sb.cdp.click_captcha()
     """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
     if tier == 0:
+        if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
+            return True
+        return False
+
+    if tier == 1:
         if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
             try:
+                dismiss_overlays(sb)
+                time.sleep(0.5)
                 print("🖱️ 调用 driver.uc_gui_click_captcha() ...")
                 drv.uc_gui_click_captcha()
                 return True
@@ -518,9 +762,11 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
                 print(f"⚠️ uc_gui_click_captcha 出错: {e}")
         return False
 
-    if tier == 1:
+    if tier == 2:
         if cdp is not None and hasattr(cdp, "solve_captcha"):
             try:
+                dismiss_overlays(sb)
+                time.sleep(0.5)
                 print("🖱️ 调用 sb.cdp.solve_captcha() ...")
                 cdp.solve_captcha()
                 return True
@@ -528,14 +774,11 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
                 print(f"⚠️ solve_captcha 出错: {e}")
         return False
 
-    if tier == 2:
-        if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
-            return True
-        return False
-
     if tier == 3:
         if cdp is not None and hasattr(cdp, "click_captcha"):
             try:
+                dismiss_overlays(sb)
+                time.sleep(0.5)
                 print("🖱️ 调用 sb.cdp.click_captcha() ...")
                 cdp.click_captcha()
                 return True
@@ -545,11 +788,9 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
     return False
 
 
-def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
+def solve_turnstile(sb, timeout=150, tag="Turnstile", first_wait=FIRST_WAIT,
                     click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD) -> bool:
-    """轮询 token; 每轮最多点一次, 轮换 4 种点击方式; 点击后等满一轮看 token。
-    组件不可见 (invisible/managed 模式) 时不点击, 只等 token 自动出现。
-    """
+    """轮询 token; 每轮先清理遮挡层, 每次最多点一次, 轮换点击方式。"""
     if turnstile_token(sb):
         return True
 
@@ -557,13 +798,18 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
     next_click = time.time() + first_wait
     clicks = 0
     attempts = 0
+
     while time.time() < deadline:
         if turnstile_token(sb):
             print(f"✅ {tag}已通过(已获取 token)")
             return True
+
         if time.time() >= next_click:
             clicks += 1
-            apply_timezone(sb)  # 时区覆盖可能在点击/重连后丢失, 每轮重设
+            apply_timezone(sb)
+            dismiss_overlays(sb)
+            time.sleep(0.8)
+
             st = js(sb, TURNSTILE_STATE_JS, {}) or {}
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
@@ -571,6 +817,7 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             cdp_ifr = _cdp_turnstile_iframes(sb)
             if cdp_ifr is not None:
                 print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
+
             if st.get("present") or st.get("iframe"):
                 tier = attempts % 4
                 attempts += 1
@@ -584,16 +831,20 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                     pass
             else:
                 print(f"⏳ {tag}组件尚未渲染, 不点击, 等待 token...")
+
             next_click = time.time() + click_retry + random.uniform(0, click_jitter)
         time.sleep(2)
+
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
 
-def handle_turnstile(sb, timeout=120, tag="Turnstile") -> bool:
+def handle_turnstile(sb, timeout=150, tag="Turnstile") -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT)
+
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
@@ -602,6 +853,7 @@ def get_current_ip(proxy_server: str = "") -> str:
     response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
     response.raise_for_status()
     return response.text.strip()
+
 
 # 时间格式化
 def format_countdown(countdown_str: str) -> str:
@@ -613,38 +865,38 @@ def format_countdown(countdown_str: str) -> str:
             return f"{h}h{m}min"
         else:
             return f"{m}min"
-    except:
+    except Exception:
         return countdown_str
 
-# 归一化日期为 YYYY/MM/DD
+
+# 归一化日期为 YYYY/MM/DD (如 28 Dec 2026 则保持原样)
 def normalize_date(date_str: str) -> str:
-    parts = date_str.split('/')
-    if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
-            return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
-            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
+    date_str = date_str.strip()
+    if '/' in date_str:
+        parts = date_str.split('/')
+        if len(parts) == 3:
+            if len(parts[2]) == 4:   # MM/DD/YYYY
+                return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
+            if len(parts[0]) == 4:   # YYYY/MM/DD
+                return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
 
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}|\d{4}/\d{1,2}/\d{1,2})"
+
+
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
+        r"(?:[Ee]xpires(?:\s+on)?|[Ee]xpiry(?:\s+date)?)\s*[:\-]?\s*" + DATE_RE,
+        DATE_RE,
     ]
-    
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
-            
     return None
 
-# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
+
 def get_expiry_from_dom(sb) -> str:
     for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
         try:
@@ -656,7 +908,8 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v2"
+
+SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v3-overlayfix"
 
 
 # 主流程
@@ -668,7 +921,7 @@ def main():
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
+    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
     chrome_args = []
@@ -676,14 +929,11 @@ def main():
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
         sb_kwargs["proxy"] = PROXY_SERVER
-        # 代理场景下禁止 WebRTC 走直连 UDP, 避免真实 IP 泄露与出口 IP 不一致
         chrome_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     else:
         print("🍭 未使用代理，直连访问")
 
     if os.name != "nt":
-        # Linux/Xvfb 无 GPU: 默认 WebGL 为 none, 是 Turnstile 判定机器人的强信号。
-        # 用 SwiftShader 软件渲染提供 WebGL (Chrome 132+ 还需 --enable-unsafe-swiftshader)。
         sb_kwargs["swiftshader"] = True
         chrome_args.append("--enable-unsafe-swiftshader")
 
@@ -699,7 +949,6 @@ def main():
 
         login_ok = False
 
-        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
         if EMAIL and PASSWORD:
             print("🚀 启动浏览器...")
             try:
@@ -708,17 +957,21 @@ def main():
                 sb.wait_for_ready_state_complete()
                 apply_timezone(sb)
                 sb.sleep(5)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(15)  # 等待页面加载
-                print(f"📧 填写邮箱...")
+                dismiss_overlays(sb)
+
+                sb.click('button[type="submit"]')  # 点击 Continue with email
+                sb.sleep(12)
+                dismiss_overlays(sb)
+
+                print("📧 填写邮箱...")
                 sb.input('input[type="email"]', EMAIL)
                 sb.sleep(3)
-                print(f"🔑 填写密码...")
+                print("🔑 填写密码...")
                 sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(6)
+                sb.sleep(5)
 
                 if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
+                    if not handle_turnstile(sb, timeout=150):
                         print("❌ 登录界面的 Turnstile 验证失败, 打印现场诊断:")
                         try:
                             diag_turnstile_dom(sb)
@@ -731,15 +984,20 @@ def main():
                             pass
                 else:
                     print("ℹ️ 未检测到 Turnstile")
+
                 sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
+                dismiss_overlays(sb)
+                sb.click('button[type="submit"]')  # 点击登录按钮
                 print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
+                sb.sleep(6)
                 sb.wait_for_ready_state_complete()
+
                 sb.open(f"{BASE_URL}/dash/billings")
                 sb.wait_for_ready_state_complete()
                 apply_timezone(sb)
                 sb.sleep(3)
+                dismiss_overlays(sb)
+
                 current_url = sb.get_current_url()
                 current_title = sb.get_title()
                 print(f"📝 当前URL: {current_url}, Title: {current_title}")
@@ -750,7 +1008,7 @@ def main():
                 else:
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
@@ -781,7 +1039,6 @@ def main():
             try:
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
                     match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
@@ -791,30 +1048,22 @@ def main():
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
-            except Exception as e:
+            except Exception:
                 pass
 
-        # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
+                dismiss_overlays(sb)
                 sb.click(outer_renew_selector)
-                sb.sleep(5)
-                print("🔄 刷新页面清除可能的广告插页...")
-                sb.refresh()
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                print("🔄 重新点击外部续期按钮, 等待验证窗口...")
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
+                sb.sleep(10)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return
 
-            # 点击续期按钮后偶尔弹出广告插页 (google_vignette): 先点 Close,
-            # 关不掉就刷新页面并重新点击续期按钮
+            # 若弹出整页广告插页 (google_vignette), 先关闭; 关不掉才刷新重试一次
             for _ in range(3):
                 if not is_ad_vignette(sb):
                     break
@@ -830,44 +1079,59 @@ def main():
                     sb.wait_for_ready_state_complete()
                 except Exception:
                     pass
-                sb.sleep(3)
+                sb.sleep(4)
+                dismiss_overlays(sb)
                 try:
                     sb.click(outer_renew_selector)
-                    sb.sleep(10)
+                    sb.sleep(12)
                 except Exception as e:
                     print(f"⚠️ 重新点击续期按钮失败: {e}")
 
-            # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
-            # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
+            # 等待续期弹窗 / Turnstile, 同时处理 "Continue with the free plan" 提示框
             continue_selectors = [
                 'button:contains("Continue with the free plan")',
                 'div[role="dialog"] button.btn-ghost:contains("Continue with the free plan")',
                 'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
             ]
-            for _ in range(15):
-                clicked = False
+
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                dismiss_overlays(sb)
+
+                clicked_continue = False
                 for sel in continue_selectors:
                     try:
                         if sb.is_element_visible(sel):
                             sb.click(sel)
-                            clicked = True
+                            clicked_continue = True
                             print("🖱️ 已点击 'Continue with the free plan' 按钮, 等待续期弹窗...")
-                            sb.sleep(6)
+                            sb.sleep(5)
                             break
                     except Exception:
                         pass
-                if clicked:
+                if clicked_continue:
+                    continue
+
+                if wait_turnstile_present(sb, timeout=1):
                     break
-                if js(sb, TURNSTILE_EXISTS_JS, False):
-                    break
+                try:
+                    if sb.is_element_present('div[role="dialog"]'):
+                        break
+                except Exception:
+                    pass
                 sb.sleep(1)
 
-            # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-            if wait_turnstile_present(sb, timeout=30):
-                turnstile_passed = handle_turnstile(sb, timeout=120)
+            # 弹窗出现后, 立刻关闭 "How your data is used" 和底部横幅广告
+            print("🧹 清理续期弹窗上的隐私弹窗和底部广告...")
+            dismiss_overlays(sb)
+            sb.sleep(2)
+
+            # 处理弹窗中的 Turnstile
+            turnstile_passed = True
+            if wait_turnstile_present(sb, timeout=20):
+                turnstile_passed = handle_turnstile(sb, timeout=150)
             else:
-                print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
+                print("ℹ️ 弹窗内未检测到 Turnstile (20s), 可能无需验证或加载异常")
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过, 打印现场诊断:")
@@ -884,24 +1148,63 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            # 点击续期按钮
+            # 点击续期按钮前再清理一次底部广告和隐私弹窗
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            time.sleep(4)
+            dismiss_overlays(sb)
+            sb.sleep(1)
 
             modal_button_clicked = False
             try:
-                selector = 'div[role="dialog"] button.btn-primary' 
+                selector = 'div[role="dialog"] button.btn-primary'
                 sb.click(selector, timeout=8)
                 modal_button_clicked = True
-                print("✅ 已点击续期按钮")
+                print("✅ 已点击续期按钮 (btn-primary)")
             except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+                print(f"主选择器点击失败: {e}")
+
+            if not modal_button_clicked:
+                # 回退: 按文本 "Renew for N days" 点击
+                for fb_sel in [
+                    'button:contains("Renew for")',
+                    'div[role="dialog"] button:contains("Renew")',
+                ]:
+                    try:
+                        sb.click(fb_sel, timeout=5)
+                        modal_button_clicked = True
+                        print(f"✅ 已点击续期按钮 ({fb_sel})")
+                        break
+                    except Exception:
+                        pass
+
+            if not modal_button_clicked:
+                # 最后回退: JS 直接触发弹窗内 Renew 按钮
+                clicked_js = js(sb, """
+                    var btns = document.querySelectorAll('div[role="dialog"] button, button');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].innerText || '').trim();
+                        if (/Renew\\s+for\\s+\\d+/i.test(t) || t === 'Renew for 4 days') {
+                            btns[i].click();
+                            return t;
+                        }
+                    }
+                    return '';
+                """, "")
+                if clicked_js:
+                    modal_button_clicked = True
+                    print(f"✅ 已通过 JS 点击续期按钮: {clicked_js}")
+
+            if not modal_button_clicked:
+                print("❌ 未能点击弹窗内的续期确认按钮")
+                send_telegram_message(format_notification("❌ 续期失败", error="续期确认按钮不可点击"))
+                return
 
             sb.sleep(5)
             sb.refresh()
             print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
+            dismiss_overlays(sb)
 
             # 提取新的到期日期和倒计时
             try:
@@ -909,7 +1212,8 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
+
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
@@ -941,7 +1245,6 @@ def main():
                             expiry_date=current_expiry or "（未获取到）"
                         )
                     )
-
         else:
             if countdown_text:
                 friendly = format_countdown(countdown_text)
@@ -964,6 +1267,7 @@ def main():
                 )
 
         print("🏁 脚本执行完毕")
+
 
 if __name__ == "__main__":
     main()
